@@ -8,3 +8,4 @@ daemon.log
 tests/_mock_*.py
 auth.json
 .env
+state.json

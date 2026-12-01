@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 HERE = Path(__file__).resolve().parent
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
@@ -35,6 +36,14 @@ FIVE_HOUR_MINS = 300
 WEEK_MINS = 10080
 REQUEST_TIMEOUT = 25.0
 ALLOWED_METHODS = {"initialize", "account/rateLimits/read"}
+
+
+_REDACT = re.compile(r"(eyJ[\w-]{10,}|[A-Za-z0-9_\-]{32,}|[\w.+-]+@[\w-]+\.[\w.]+)")
+
+
+def safe_text(v, limit: int = 160) -> str:
+    """Short, single-line, token-looking strings and emails removed."""
+    return _REDACT.sub("<redacted>", " ".join(str(v).split()))[:limit]
 
 
 def log(msg: str) -> None:
@@ -73,6 +82,42 @@ def candidate_codex_paths() -> list[list[str]]:
                 if [hit] not in out:
                     out.append([hit])
     return out
+
+
+def candidate_homes() -> list[str | None]:
+    """CODEX_HOME values to try. None = let Codex pick its default."""
+    homes: list[str | None] = [None]
+    env_home = os.environ.get("CODEX_HOME")
+    user = Path.home()
+    local = os.environ.get("LOCALAPPDATA")
+    roam = os.environ.get("APPDATA")
+    paths = [env_home, user / ".codex", user / ".codex-chatgpt"]
+    if local:
+        paths += [Path(local) / "OpenAI" / "Codex" / "home", Path(local) / "OpenAI" / "Codex" / "codex-home",
+                  Path(local) / "OpenAI" / "Codex"]
+    if roam:
+        paths += [Path(roam) / "OpenAI" / "Codex", Path(roam) / "Codex"]
+    for p in paths:
+        if p and Path(p).is_dir() and str(p) not in homes:
+            homes.append(str(p))
+    return homes
+
+
+STATE_FILE = HERE / "state.json"
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(d: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(d), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def build_command(args: argparse.Namespace) -> list[str]:
@@ -159,10 +204,12 @@ class AppServerClient:
             if resp.get("id") != rid:
                 continue
             if "error" in resp:
-                text = str(resp["error"]).lower()
-                if "401" in text or "auth" in text or "sign" in text:
-                    raise PermissionError("Sign in to Codex first")
-                raise RuntimeError("Codex usage unavailable")
+                err = resp["error"] if isinstance(resp["error"], dict) else {}
+                text = safe_text(err.get("message", resp["error"]))
+                low = text.lower()
+                if "401" in low or "authentication required" in low or "not logged in" in low or "sign in" in low or "log in" in low:
+                    raise PermissionError("Sign in to Codex first: " + text)
+                raise RuntimeError("Codex usage unavailable: " + text)
             result = resp.get("result")
             if not isinstance(result, dict):
                 raise RuntimeError("Bad response")
@@ -296,14 +343,91 @@ def refresh_skin(rainmeter: str | None, config: str) -> None:
         pass
 
 
+def diagnose(args) -> int:
+    """Print where Codex keeps its login and what the app-server says. No secrets are printed."""
+    print(f"codex_meter {APP_VERSION}")
+    try:
+        cmd = build_command(args)
+    except RuntimeError as exc:
+        print("codex binary:", exc)
+        return 1
+    print("command:", " ".join(cmd))
+    print("CODEX_HOME env:", os.environ.get("CODEX_HOME") or "(not set)")
+    for home in candidate_homes():
+        label = home or "(codex default)"
+        info = [f"home {label}"]
+        if home:
+            h = Path(home)
+            info.append("auth.json " + ("present" if (h / "auth.json").is_file() else "absent"))
+            cfg = h / "config.toml"
+            if cfg.is_file():
+                try:
+                    for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.strip().startswith("cli_auth_credentials_store"):
+                            info.append(line.strip())
+                except OSError:
+                    pass
+        # `codex login status` prints only "Logged in using ..." / "Not logged in"
+        if not args.wsl and not args.mock:
+            env = os.environ.copy()
+            env.pop("OPENAI_API_KEY", None)
+            if home:
+                env["CODEX_HOME"] = home
+            try:
+                r = subprocess.run([cmd[0], "login", "status"], capture_output=True, text=True, timeout=20, env=env,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                info.append("login status: " + safe_text((r.stdout + " " + r.stderr).strip(), 80))
+            except Exception as exc:  # noqa: BLE001
+                info.append(f"login status failed: {type(exc).__name__}")
+        c = AppServerClient(cmd, home)
+        try:
+            c.start()
+            res = c.read_limits()
+            w = pick_windows(res)
+            info.append(f"rateLimits OK (5h window: {bool(w['five'])}, weekly window: {bool(w['week'])}, keys: {sorted(res.keys())[:8]})")
+        except Exception as exc:  # noqa: BLE001
+            info.append(f"rateLimits FAILED: {type(exc).__name__}: {exc}")
+        finally:
+            c.stop()
+        print(" | ".join(info))
+    return 0
+
+
 # ------------------------------------------------------------------ main loop
+def connect_auto(args):
+    """Start app-server, trying CODEX_HOME candidates until one returns limits."""
+    cmd = build_command(args)
+    if args.codex_home:
+        homes = [args.codex_home]
+    else:
+        saved = load_state().get("home", "__none__")
+        homes = candidate_homes()
+        if saved != "__none__" and saved in homes:
+            homes.remove(saved)
+            homes.insert(0, saved)
+    last_exc: Exception = RuntimeError("no profile tried")
+    for home in homes:
+        client = AppServerClient(cmd, home)
+        try:
+            client.start()
+            result = client.read_limits()
+            save_state({"home": home})
+            log(f"connected, CODEX_HOME={home or 'default'}")
+            return client, result
+        except Exception as exc:  # noqa: BLE001
+            log(f"home {home or 'default'}: {type(exc).__name__}: {exc}")
+            last_exc = exc
+            client.stop()
+    raise last_exc
+
+
 def one_cycle(client: AppServerClient | None, args, last_ok):
     now = time.time()
     try:
         if client is None:
-            client = AppServerClient(build_command(args), args.codex_home)
-            client.start()
-        result = client.read_limits()
+            client, result = connect_auto(args)
+        else:
+            result = client.read_limits()
         wins = pick_windows(result)
         status = "OK" if (wins["five"] or wins["week"]) else "NO_DATA"
         v = build_vars(result, status, now, now)
@@ -337,10 +461,14 @@ def main() -> int:
     ap.add_argument("--interval", type=int, default=60, help="Seconds between reads (min 30)")
     ap.add_argument("--once", action="store_true", help="Read once, print, write files, exit")
     ap.add_argument("--find", action="store_true", help="List codex binaries found, then exit")
+    ap.add_argument("--diagnose", action="store_true", help="Show where Codex keeps its login and test each profile")
     ap.add_argument("--mock", help=argparse.SUPPRESS)
     ap.add_argument("--rainmeter", help="Path to Rainmeter.exe to !Refresh the skin after each write")
     ap.add_argument("--config", default="CodexMeter", help="Rainmeter config name for --rainmeter")
     args = ap.parse_args()
+
+    if args.diagnose:
+        return diagnose(args)
 
     if args.find:
         for c in candidate_codex_paths():

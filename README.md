@@ -24,7 +24,7 @@ How it works: `codex_meter.py` starts `codex app-server` (the same program the C
 ## Troubleshooting
 - Not found: pass the binary: `python codex_meter.py --codex "C:\path\to\codex.exe"`. The Windows Codex app bundles `codex.exe` in its `resources` folder; set `CODEX_CLI_PATH` to it if you know where it is.
 - Codex only lives in WSL: `python codex_meter.py --wsl`.
-- `SIGN_IN` status: open Codex and sign in, the meter recovers on its own.
+- `SIGN_IN` status: run `python codex_meter.py --diagnose` and read its lines (it shows which Codex profile folders exist, whether auth.json is present, `codex login status`, and the app-server answer; no secrets are printed). The meter tries several profile folders automatically and remembers the one that works; force one with `--codex-home PATH`. If Codex itself is not signed in, sign in via the Codex app and the meter recovers by itself.
 - Status `ERROR` / `NO_DATA`: see `daemon.log`. Last good numbers stay on screen.
 - Percentages come from an unofficial Codex method and the allowance rules can change (ChatGPT and Codex share one allowance from December). Compare with Settings > Usage once.
 
