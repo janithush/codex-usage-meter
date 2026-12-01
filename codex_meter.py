@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 HERE = Path(__file__).resolve().parent
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
@@ -313,9 +313,9 @@ def window_vars(prefix: str, w: dict | None, now: float) -> dict:
     }
 
 
-def build_vars(result: dict | None, status: str, now: float, last_ok: float | None) -> dict:
+def build_vars(result: dict | None, status: str, now: float, last_ok: float | None, note: str = "") -> dict:
     wins = pick_windows(result) if result else {"five": None, "week": None}
-    v = {"Status": status}
+    v = {"Status": status, "Note": note}
     v.update(window_vars("Five", wins["five"], now))
     v.update(window_vars("Week", wins["week"], now))
     v["UpdatedAt"] = datetime.fromtimestamp(now).strftime("%I:%M:%S %p").lstrip("0")
@@ -341,6 +341,75 @@ def refresh_skin(rainmeter: str | None, config: str) -> None:
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+# ------------------------------------------------------------------ session-log fallback
+def _log_window(w):
+    if not isinstance(w, dict) or _num(w.get("used_percent")) is None:
+        return None
+    return {"usedPercent": w["used_percent"], "windowDurationMins": w.get("window_minutes"),
+            "resetsAt": w.get("resets_at")}
+
+
+def _iso_epoch(ts) -> float | None:
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_session_log_limits(homes: list[str | None], max_files: int = 12):
+    """Newest rate_limits snapshot Codex itself wrote into its session logs.
+
+    Read-only; looks only at event_msg/token_count lines and copies nothing but
+    the percentages and reset times. Returns (result_like_app_server, as_of_epoch) or None.
+    """
+    files = []
+    for h in homes:
+        base = Path(h) if h else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        sess = base / "sessions"
+        if sess.is_dir():
+            files += [(f.stat().st_mtime, f) for f in sess.rglob("rollout-*.jsonl") if f.is_file()]
+    files.sort(reverse=True)
+    best = None
+    for mtime, f in files[:max_files]:
+        try:
+            with f.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 400_000))
+                tail = fh.read().decode("utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(tail):
+            if '"rate_limits"' not in line or '"token_count"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            payload = ev.get("payload") if isinstance(ev, dict) else None
+            rl = payload.get("rate_limits") if isinstance(payload, dict) else None
+            if not isinstance(rl, dict) or rl.get("limit_id") not in (None, "codex"):
+                continue
+            snap = {"primary": _log_window(rl.get("primary")), "secondary": _log_window(rl.get("secondary"))}
+            if not (snap["primary"] or snap["secondary"]):
+                continue
+            when = _iso_epoch(ev.get("timestamp")) or mtime
+            if best is None or when > best[1]:
+                best = ({"rateLimits": snap}, when)
+            break  # newest event in this file found
+    return best
+
+
+def apply_log_staleness(result: dict, as_of: float, now: float) -> dict:
+    """A window whose reset time has passed has reset since the log line was written."""
+    snap = result["rateLimits"]
+    for key in ("primary", "secondary"):
+        w = snap.get(key)
+        if w and _num(w.get("resetsAt")) and w["resetsAt"] < now:
+            snap[key] = dict(w, usedPercent=0, resetsAt=None)
+    return result
 
 
 def diagnose(args) -> int:
@@ -390,6 +459,13 @@ def diagnose(args) -> int:
         finally:
             c.stop()
         print(" | ".join(info))
+    got = read_session_log_limits(candidate_homes())
+    if got:
+        w = pick_windows(got[0])
+        print(f"session log fallback: found snapshot from {datetime.fromtimestamp(got[1]).isoformat(timespec='seconds')} "
+              f"(5h window: {bool(w['five'])}, weekly window: {bool(w['week'])})")
+    else:
+        print("session log fallback: no rate_limits snapshot found in session files")
     return 0
 
 
@@ -440,13 +516,23 @@ def one_cycle(client: AppServerClient | None, args, last_ok):
         log(f"{type(exc).__name__}: {exc}")
     if client:
         client.stop()
+    # Fallback: newest numbers Codex wrote into its own session logs
+    got = read_session_log_limits(candidate_homes())
+    if got:
+        result, as_of = got
+        result = apply_log_staleness(result, as_of, now)
+        stamp = datetime.fromtimestamp(as_of).strftime("%a %I:%M %p").replace(" 0", " ")
+        note = f"From Codex session log (as of {stamp}); updates when you use Codex"
+        log(f"live read failed ({status}); using session log from {stamp}")
+        return None, build_vars(result, "LOG", now, as_of, note), last_ok
     # keep last good numbers on screen when possible
     prev = {}
     try:
         prev = json.loads(OUT_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    prev.update({"Status": status, "UpdatedAt": datetime.fromtimestamp(now).strftime("%I:%M:%S %p").lstrip("0")})
+    prev.update({"Status": status, "Note": {"SIGN_IN": "Codex sign-in problem, see daemon.log"}.get(status, "Read failed, see daemon.log") + "; showing last numbers",
+                 "UpdatedAt": datetime.fromtimestamp(now).strftime("%I:%M:%S %p").lstrip("0")})
     base = build_vars(None, status, now, last_ok)
     for k, val in base.items():
         prev.setdefault(k, val)

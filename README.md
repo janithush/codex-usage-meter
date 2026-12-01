@@ -21,6 +21,9 @@ How it works: `codex_meter.py` starts `codex app-server` (the same program the C
 6. In Rainmeter: Refresh all, load `CodexMeter` > `CodexMeter.ini`.
 7. Optional autostart: put a shortcut to `launch_daemon.vbs` in `shell:startup`.
 
+## Fallback: Codex session logs
+If the live read fails (for example a 401 from the usage endpoint), the meter reads the newest `rate_limits` numbers Codex itself wrote into `~/.codex/sessions/**/rollout-*.jsonl` (only the percentages and reset times, read-only). The skin then shows a note "From Codex session log (as of ...)". These numbers only update when you use Codex. If a window's reset time has passed, it shows 0% until the next Codex activity.
+
 ## Troubleshooting
 - Not found: pass the binary: `python codex_meter.py --codex "C:\path\to\codex.exe"`. The Windows Codex app bundles `codex.exe` in its `resources` folder; set `CODEX_CLI_PATH` to it if you know where it is.
 - Codex only lives in WSL: `python codex_meter.py --wsl`.

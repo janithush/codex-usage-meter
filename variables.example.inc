@@ -1,5 +1,6 @@
 [Variables]
 Status=OK
+Note=
 FiveUsed=37%
 FiveLeft=63%
 FivePct=37
