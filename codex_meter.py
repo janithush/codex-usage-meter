@@ -27,8 +27,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.4.0"
-HERE = Path(__file__).resolve().parent
+APP_VERSION = "1.5.0"
+HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
 LOG_FILE = HERE / "daemon.log"
@@ -46,7 +46,13 @@ def safe_text(v, limit: int = 160) -> str:
     return _REDACT.sub("<redacted>", " ".join(str(v).split()))[:limit]
 
 
+CHECK_MODE = False  # --check: read-only, print to screen, write no files
+
+
 def log(msg: str) -> None:
+    if CHECK_MODE:
+        print("  -", msg)
+        return
     try:
         if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
             LOG_FILE.write_text("", encoding="utf-8")
@@ -114,6 +120,8 @@ def load_state() -> dict:
 
 
 def save_state(d: dict) -> None:
+    if CHECK_MODE:
+        return
     try:
         STATE_FILE.write_text(json.dumps(d), encoding="utf-8")
     except OSError:
@@ -471,7 +479,7 @@ def diagnose(args) -> int:
         finally:
             c.stop()
         print(" | ".join(info))
-    if os.name == "nt" and shutil.which("wsl.exe"):
+    if (args.wsl or args.with_wsl) and os.name == "nt" and shutil.which("wsl.exe"):
         print("--- WSL")
         try:
             r = subprocess.run(["wsl.exe", "-e", "bash", "-lc", "command -v codex && codex login status 2>&1 | head -2; ls -d ~/.codex ~/.codex/sessions 2>&1; ls -t ~/.codex/sessions/*/*/* 2>/dev/null | head -1"],
@@ -597,14 +605,17 @@ class Source:
             self.client = None
 
 
+LOCAL_NAME = os.environ.get("CODEX_METER_LOCAL_NAME") or ("Windows" if os.name == "nt" else "WSL")  # machine this script runs on
+
+
 def make_sources(args) -> list[Source]:
     srcs: list[Source] = []
     if args.mock:
-        return [Source("Windows", lambda: [sys.executable, args.mock], lambda: [args.codex_home] if args.codex_home else [None], "home_win")]
+        return [Source(LOCAL_NAME, lambda: [sys.executable, args.mock], lambda: [args.codex_home] if args.codex_home else [None], "home_win")]
     if not args.wsl:
-        srcs.append(Source("Windows", lambda: build_command(args),
+        srcs.append(Source(LOCAL_NAME, lambda: build_command(args),
                            lambda: [args.codex_home] if args.codex_home else candidate_homes(), "home_win"))
-    if (args.wsl or (os.name == "nt" and not args.no_wsl)) and shutil.which("wsl.exe"):
+    if (args.wsl or args.with_wsl) and shutil.which("wsl.exe"):
         distro = ["-d", args.wsl_distro] if args.wsl_distro else []
         srcs.append(Source("WSL", lambda: ["wsl.exe", *distro, "-e", "bash", "-lc", "codex app-server"],
                            lambda: [None], "home_wsl"))
@@ -615,8 +626,8 @@ def log_candidates(args) -> list[tuple[str, dict, float]]:
     out = []
     groups = []
     if not args.wsl:
-        groups.append(("Windows", [args.codex_home] if args.codex_home else candidate_homes()))
-    if args.wsl or not args.no_wsl:
+        groups.append((LOCAL_NAME, [args.codex_home] if args.codex_home else candidate_homes()))
+    if args.wsl or args.with_wsl or args.wsl_codex_home:
         groups.append(("WSL", wsl_homes(args.wsl_codex_home)))
     for name, homes in groups:
         if homes:
@@ -691,11 +702,35 @@ def one_cycle(sources: list[Source], args, last_ok):
     return prev, last_ok
 
 
+def run_check(args) -> int:
+    """One read-only reading with a short, screenshot-friendly result. Writes no files."""
+    global CHECK_MODE
+    CHECK_MODE = True
+    where = "Windows" if os.name == "nt" else "WSL/Linux"
+    print(f"Codex usage check ({where}, codex_meter {APP_VERSION})")
+    try:
+        print("codex:", " ".join(build_command(args)[:1]))
+    except RuntimeError as exc:
+        print("codex: NOT FOUND -", exc)
+    print("CODEX_HOME:", os.environ.get("CODEX_HOME") or "default (~/.codex)")
+    sources = make_sources(args)
+    v, _ = one_cycle(sources, args, None)
+    for src in sources:
+        src.stop()
+    print(f"result: {v.get('Status')}  source: {v.get('Source', 'n/a')}")
+    print(f"5-hour: {v.get('FiveUsed')} used, resets in {v.get('FiveResetIn')} ({v.get('FiveResetAt')})")
+    print(f"weekly: {v.get('WeekUsed')} used, resets in {v.get('WeekResetIn')} ({v.get('WeekResetAt')})")
+    if v.get("Note"):
+        print("note:", v["Note"])
+    return 0 if v.get("Status") == "OK" else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Codex usage meter daemon")
     ap.add_argument("--codex", help="Path to codex(.exe)")
-    ap.add_argument("--wsl", action="store_true", help="Use ONLY Codex inside WSL (default: Windows and WSL both)")
-    ap.add_argument("--no-wsl", action="store_true", help="Do not use WSL at all")
+    ap.add_argument("--wsl", action="store_true", help="Use ONLY Codex inside WSL (opt-in; off by default)")
+    ap.add_argument("--with-wsl", action="store_true", help="Also read WSL Codex from Windows (opt-in; off by default)")
+    ap.add_argument("--check", action="store_true", help="Read-only check, prints a short result, writes no files (run it inside WSL/Linux or Windows)")
     ap.add_argument("--wsl-distro", help="WSL distro name for the live read (default distro if omitted)")
     ap.add_argument("--wsl-codex-home", help=r"WSL .codex folder as a Windows path, e.g. \\wsl.localhost\Ubuntu\home\me\.codex")
     ap.add_argument("--codex-home", help="CODEX_HOME to use (default: Codex's own)")
@@ -717,6 +752,9 @@ def main() -> int:
         if not candidate_codex_paths():
             print("none found")
         return 0
+
+    if args.check:
+        return run_check(args)
 
     interval = max(30, args.interval)
     sources = make_sources(args)

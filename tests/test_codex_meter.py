@@ -1,4 +1,5 @@
 import json, os, subprocess, sys, unittest
+os.environ["CODEX_METER_LOCAL_NAME"] = "Windows"
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))

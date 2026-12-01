@@ -24,8 +24,13 @@ How it works: `codex_meter.py` starts `codex app-server` (the same program the C
 ## Where Codex runs, and what the meter can see
 Codex can run in three places: the Windows app, WSL (e.g. via First Mate), and a remote Linux server (e.g. Instinct's sandbox). Limits belong to the **account**, so a live read from any one place shows the total across all three.
 - **Live read (preferred):** the meter asks Windows Codex first, then WSL Codex (`wsl.exe -e bash -lc "codex app-server"`). Whichever works is shown as "Windows (live)" or "WSL (live)".
-- **Fallback, this laptop only:** if no live read works, it reads the newest `rate_limits` numbers Codex wrote into session logs on this laptop (Windows `~\.codex\sessions` and WSL `\\wsl.localhost\<distro>\home\<user>\.codex\sessions`, read-only, percentages and reset times only) and shows the freshest one, labelled "Windows log" or "WSL log" with the time. Runs on other machines (a server) are **not** in these logs, so these numbers can be too low. They are only used if under 3 hours old and the reset time is still ahead; otherwise the skin shows `--` and STALE. It never shows a made-up 0%.
-- Options: `--no-wsl`, `--wsl` (WSL only), `--wsl-distro NAME`, `--wsl-codex-home PATH`.
+- **Fallback, this laptop only:** if no live read works, it reads the newest `rate_limits` numbers Codex wrote into the Windows session logs (`~\.codex\sessions`, read-only, percentages and reset times only; WSL logs only with `--with-wsl`) and shows the freshest one, labelled "Windows log" or "WSL log" with the time. Runs on other machines (a server) are **not** in these logs, so these numbers can be too low. They are only used if under 3 hours old and the reset time is still ahead; otherwise the skin shows `--` and STALE. It never shows a made-up 0%.
+- Options: `--with-wsl`, `--wsl` (WSL only), `--wsl-distro NAME`, `--wsl-codex-home PATH`.
+
+## Check from inside WSL (no Windows involvement)
+In your WSL terminal, one command, read-only, writes no files:
+`curl -fsSL https://raw.githubusercontent.com/janithush/codex-usage-meter/main/codex_meter.py | python3 - --check`
+or from a clone: `python3 codex_meter.py --check`. It does one live read (with the refresh retry), falls back to the WSL session log, and prints a short result. On Windows use `python codex_meter.py --check`.
 
 ## Expired login (401)
 `account/rateLimits/read` does not refresh an expired login by itself. On a 401 the meter asks Codex to refresh its own login (`account/read` with `refreshToken: true`, the normal Codex refresh flow) and retries once. The meter never reads or handles tokens; Codex updates its own login file as it does in normal use.
