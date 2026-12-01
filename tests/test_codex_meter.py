@@ -68,7 +68,15 @@ class LogFallback(unittest.TestCase):
             self._home(tmp, -60)
             res, as_of = cm.read_session_log_limits([tmp])
             res = cm.apply_log_staleness(res, as_of, time.time())
-            self.assertEqual(cm.pick_windows(res)["five"]["usedPercent"], 0)
+            self.assertIsNone(cm.pick_windows(res)["five"])  # never a fake 0%
+
+    def test_old_snapshot_is_stale_not_zero(self):
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            self._home(tmp, 3600)
+            res, as_of = cm.read_session_log_limits([tmp])
+            res = cm.apply_log_staleness(res, as_of, time.time() + 4 * 3600)
+            self.assertIsNone(cm.pick_windows(res)["five"]); self.assertIsNone(cm.pick_windows(res)["week"])
 
     def test_auth_error_uses_log(self):
         import tempfile

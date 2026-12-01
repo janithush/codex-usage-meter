@@ -402,13 +402,17 @@ def read_session_log_limits(homes: list[str | None], max_files: int = 12):
     return best
 
 
+LOG_MAX_AGE_SECS = 3 * 3600
+
+
 def apply_log_staleness(result: dict, as_of: float, now: float) -> dict:
-    """A window whose reset time has passed has reset since the log line was written."""
+    """Never invent numbers: drop a window if its snapshot is old or its reset time has passed."""
     snap = result["rateLimits"]
+    too_old = (now - as_of) > LOG_MAX_AGE_SECS
     for key in ("primary", "secondary"):
         w = snap.get(key)
-        if w and _num(w.get("resetsAt")) and w["resetsAt"] < now:
-            snap[key] = dict(w, usedPercent=0, resetsAt=None)
+        if w and (too_old or (_num(w.get("resetsAt")) and w["resetsAt"] < now)):
+            snap[key] = None
     return result
 
 
@@ -522,9 +526,14 @@ def one_cycle(client: AppServerClient | None, args, last_ok):
         result, as_of = got
         result = apply_log_staleness(result, as_of, now)
         stamp = datetime.fromtimestamp(as_of).strftime("%a %I:%M %p").replace(" 0", " ")
-        note = f"From Codex session log (as of {stamp}); updates when you use Codex"
-        log(f"live read failed ({status}); using session log from {stamp}")
-        return None, build_vars(result, "LOG", now, as_of, note), last_ok
+        usable = bool(pick_windows(result)["five"] or pick_windows(result)["week"])
+        if usable:
+            note = f"From Codex session log (as of {stamp}); updates when you use Codex"
+            log(f"live read failed ({status}); using session log from {stamp}")
+            return None, build_vars(result, "LOG", now, as_of, note), last_ok
+        note = f"STALE: no live data. Newest Codex log snapshot is from {stamp}"
+        log(f"live read failed ({status}); session log snapshot too old ({stamp}), showing --")
+        return None, build_vars(None, "STALE", now, last_ok, note), last_ok
     # keep last good numbers on screen when possible
     prev = {}
     try:
