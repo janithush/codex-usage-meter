@@ -2,6 +2,7 @@
 import json, sys, time
 mode = sys.argv[1] if len(sys.argv) > 1 else "ok"
 now = int(time.time())
+refreshed = False
 for line in sys.stdin:
     msg = json.loads(line)
     m, rid = msg.get("method"), msg.get("id")
@@ -9,8 +10,11 @@ for line in sys.stdin:
         continue
     if m == "initialize":
         out = {"id": rid, "result": {"userAgent": "mock"}}
+    elif m == "account/read":
+        refreshed = bool((msg.get("params") or {}).get("refreshToken"))
+        out = {"id": rid, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": False}}
     elif m == "account/rateLimits/read":
-        if mode == "auth":
+        if mode == "auth" or (mode == "stale" and not refreshed):
             out = {"id": rid, "error": {"code": 401, "message": "authentication required"}}
         else:
             snap = {"limitId": "codex", "primary": {"usedPercent": 37, "windowDurationMins": 300, "resetsAt": now + 2 * 3600 + 14 * 60},

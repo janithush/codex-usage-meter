@@ -94,6 +94,16 @@ class LogFallback(unittest.TestCase):
             self.assertEqual(v["Status"], "LOG"); self.assertEqual(v["FiveUsed"], "13%"); self.assertEqual(v["WeekUsed"], "93%")
             self.assertIn("this laptop only", v["Note"])
 
+class Refresh(unittest.TestCase):
+    def test_401_triggers_codex_own_refresh_then_ok(self):
+        p = run_once("stale")
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        v = json.loads(p.stdout); self.assertEqual(v["Status"], "OK"); self.assertEqual(v["FiveUsed"], "37%")
+
+    def test_refresh_method_is_allowed_but_nothing_else(self):
+        self.assertIn("account/read", cm.ALLOWED_METHODS)
+        self.assertNotIn("account/login/start", cm.ALLOWED_METHODS)
+
 class MultiSource(unittest.TestCase):
     def _log(self, home, age_secs, used):
         import time, datetime as dt

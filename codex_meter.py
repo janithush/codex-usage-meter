@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 HERE = Path(__file__).resolve().parent
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
@@ -35,7 +35,7 @@ LOG_FILE = HERE / "daemon.log"
 FIVE_HOUR_MINS = 300
 WEEK_MINS = 10080
 REQUEST_TIMEOUT = 25.0
-ALLOWED_METHODS = {"initialize", "account/rateLimits/read"}
+ALLOWED_METHODS = {"initialize", "account/rateLimits/read", "account/read"}
 
 
 _REDACT = re.compile(r"(eyJ[\w-]{10,}|[A-Za-z0-9_\-]{32,}|[\w.+-]+@[\w-]+\.[\w.]+)")
@@ -203,7 +203,7 @@ class AppServerClient:
                 continue
             if "error" in resp:
                 err = resp["error"] if isinstance(resp["error"], dict) else {}
-                text = safe_text(err.get("message", resp["error"]))
+                text = safe_text(err.get("message", resp["error"]), 400)
                 low = text.lower()
                 if "401" in low or "authentication required" in low or "not logged in" in low or "sign in" in low or "log in" in low:
                     raise PermissionError("Sign in to Codex first: " + text)
@@ -215,7 +215,17 @@ class AppServerClient:
         raise TimeoutError("Codex did not answer in time")
 
     def read_limits(self) -> dict:
-        return self.request("account/rateLimits/read")
+        try:
+            return self.request("account/rateLimits/read")
+        except PermissionError:
+            # rateLimits/read never refreshes an expired login by itself. `account/read` with
+            # refreshToken=true asks Codex to run its own normal refresh (Codex updates its
+            # own login file; this program never sees tokens). Then retry once.
+            try:
+                self.request("account/read", {"refreshToken": True})
+            except Exception as exc:  # noqa: BLE001
+                log(f"refresh via account/read failed: {type(exc).__name__}: {exc}")
+            return self.request("account/rateLimits/read")
 
     def stop(self) -> None:
         p, self.proc = self.proc, None
@@ -457,7 +467,7 @@ def diagnose(args) -> int:
             w = pick_windows(res)
             info.append(f"rateLimits OK (5h window: {bool(w['five'])}, weekly window: {bool(w['week'])}, keys: {sorted(res.keys())[:8]})")
         except Exception as exc:  # noqa: BLE001
-            info.append(f"rateLimits FAILED: {type(exc).__name__}: {exc}")
+            info.append(f"rateLimits FAILED: {type(exc).__name__}: {safe_text(exc, 300)}")
         finally:
             c.stop()
         print(" | ".join(info))
@@ -470,6 +480,15 @@ def diagnose(args) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"wsl check failed: {type(exc).__name__}")
         print("WSL session folders seen from Windows:", wsl_homes(args.wsl_codex_home) or "none")
+        src = Source("WSL", lambda: ["wsl.exe", *(["-d", args.wsl_distro] if args.wsl_distro else []), "-e", "bash", "-lc", "codex app-server"], lambda: [None], "home_wsl")
+        try:
+            res = src.live(args)
+            w = pick_windows(res)
+            print(f"WSL live read: OK (5h window: {bool(w['five'])}, weekly window: {bool(w['week'])})")
+        except Exception as exc:  # noqa: BLE001
+            print(f"WSL live read: FAILED {type(exc).__name__}: {safe_text(exc, 300)}")
+        finally:
+            src.stop()
     got = read_session_log_limits(candidate_homes())
     if got:
         w = pick_windows(got[0])
@@ -481,32 +500,56 @@ def diagnose(args) -> int:
 
 
 # ------------------------------------------------------------------ main loop
+_wsl_cache: dict = {"t": 0.0, "v": []}
+
+
+def _decode(b: bytes) -> str:
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff") or (len(b) > 1 and b[1:2] == b"\x00"):
+        return b.decode("utf-16", errors="ignore")
+    return b.decode("utf-8", errors="ignore")
+
+
+def _wsl(cmd_args: list[str], timeout: int = 20) -> str:
+    try:
+        r = subprocess.run(["wsl.exe", *cmd_args], capture_output=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return _decode(r.stdout).replace("\x00", "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def wsl_homes(explicit: str | None = None) -> list[str]:
-    """Codex homes inside WSL, reached through the \\\\wsl.localhost share (read-only)."""
+    """Windows paths to Codex homes inside WSL (read through the wsl.localhost share)."""
     if explicit:
         return [explicit]
+    if os.name != "nt" or not shutil.which("wsl.exe"):
+        return []
+    if time.time() - _wsl_cache["t"] < 600 and _wsl_cache["t"]:
+        return list(_wsl_cache["v"])
     out: list[str] = []
-    for root in (r"\\wsl.localhost", r"\\wsl$"):
-        try:
-            distros = os.listdir(root)
-        except OSError:
-            continue
-        for distro in distros:
-            base = Path(root) / distro
-            users = []
+    # 1) the default distro's own answer: wslpath converts ~/.codex to the right UNC path
+    p = _wsl(["-e", "bash", "-lc", "wslpath -w ~/.codex"])
+    p = p.splitlines()[-1].strip() if p else ""
+    if p.startswith("\\\\"):
+        out.append(p)
+    # 2) every installed distro: \\wsl.localhost\<distro>\home\<user>\.codex
+    names = [n.strip() for n in _wsl(["-l", "-q"]).splitlines() if n.strip()]
+    for d in names:
+        for root in (r"\\wsl.localhost", r"\\wsl$"):
+            base = Path(root) / d
             try:
                 users = [base / "home" / u for u in os.listdir(base / "home")] + [base / "root"]
             except OSError:
-                users = [base / "root"]
+                continue
             for u in users:
-                h = u / ".codex"
+                h = str(u / ".codex")
                 try:
-                    if (h / "sessions").is_dir():
-                        out.append(str(h))
+                    if (u / ".codex" / "sessions").is_dir() and h not in out:
+                        out.append(h)
                 except OSError:
                     pass
-        if out:
             break
+    _wsl_cache.update(t=time.time(), v=list(out))
     return out
 
 
@@ -574,7 +617,7 @@ def log_candidates(args) -> list[tuple[str, dict, float]]:
     if not args.wsl:
         groups.append(("Windows", [args.codex_home] if args.codex_home else candidate_homes()))
     if args.wsl or not args.no_wsl:
-        groups.append(("WSL", wsl_homes(args.wsl_codex_home) if os.name == "nt" or args.wsl_codex_home else []))
+        groups.append(("WSL", wsl_homes(args.wsl_codex_home)))
     for name, homes in groups:
         if homes:
             got = read_session_log_limits(homes)
