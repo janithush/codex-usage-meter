@@ -21,8 +21,11 @@ How it works: `codex_meter.py` starts `codex app-server` (the same program the C
 6. In Rainmeter: Refresh all, load `CodexMeter` > `CodexMeter.ini`.
 7. Optional autostart: put a shortcut to `launch_daemon.vbs` in `shell:startup`.
 
-## Fallback: Codex session logs
-If the live read fails (for example a 401 from the usage endpoint), the meter reads the newest `rate_limits` numbers Codex itself wrote into `~/.codex/sessions/**/rollout-*.jsonl` (only the percentages and reset times, read-only). The skin then shows a note "From Codex session log (as of ...)". These numbers only update when you use Codex. If a window's reset time has passed, it shows 0% until the next Codex activity.
+## Where Codex runs, and what the meter can see
+Codex can run in three places: the Windows app, WSL (e.g. via First Mate), and a remote Linux server (e.g. Instinct's sandbox). Limits belong to the **account**, so a live read from any one place shows the total across all three.
+- **Live read (preferred):** the meter asks Windows Codex first, then WSL Codex (`wsl.exe -e bash -lc "codex app-server"`). Whichever works is shown as "Windows (live)" or "WSL (live)".
+- **Fallback, this laptop only:** if no live read works, it reads the newest `rate_limits` numbers Codex wrote into session logs on this laptop (Windows `~\.codex\sessions` and WSL `\\wsl.localhost\<distro>\home\<user>\.codex\sessions`, read-only, percentages and reset times only) and shows the freshest one, labelled "Windows log" or "WSL log" with the time. Runs on other machines (a server) are **not** in these logs, so these numbers can be too low. They are only used if under 3 hours old and the reset time is still ahead; otherwise the skin shows `--` and STALE. It never shows a made-up 0%.
+- Options: `--no-wsl`, `--wsl` (WSL only), `--wsl-distro NAME`, `--wsl-codex-home PATH`.
 
 ## Troubleshooting
 - Not found: pass the binary: `python codex_meter.py --codex "C:\path\to\codex.exe"`. The Windows Codex app bundles `codex.exe` in its `resources` folder; set `CODEX_CLI_PATH` to it if you know where it is.

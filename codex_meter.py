@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 HERE = Path(__file__).resolve().parent
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
@@ -123,8 +123,6 @@ def save_state(d: dict) -> None:
 def build_command(args: argparse.Namespace) -> list[str]:
     if args.mock:
         return [sys.executable, args.mock]
-    if args.wsl:
-        return ["wsl.exe", "codex", "app-server"]
     if args.codex:
         return [args.codex, "app-server"]
     cands = candidate_codex_paths()
@@ -463,6 +461,15 @@ def diagnose(args) -> int:
         finally:
             c.stop()
         print(" | ".join(info))
+    if os.name == "nt" and shutil.which("wsl.exe"):
+        print("--- WSL")
+        try:
+            r = subprocess.run(["wsl.exe", "-e", "bash", "-lc", "command -v codex && codex login status 2>&1 | head -2; ls -d ~/.codex ~/.codex/sessions 2>&1; ls -t ~/.codex/sessions/*/*/* 2>/dev/null | head -1"],
+                               capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
+            print(safe_text(r.stdout.replace("\x00", ""), 600) or "(no output)", safe_text(r.stderr.replace("\x00", ""), 200))
+        except Exception as exc:  # noqa: BLE001
+            print(f"wsl check failed: {type(exc).__name__}")
+        print("WSL session folders seen from Windows:", wsl_homes(args.wsl_codex_home) or "none")
     got = read_session_log_limits(candidate_homes())
     if got:
         w = pick_windows(got[0])
@@ -474,66 +481,158 @@ def diagnose(args) -> int:
 
 
 # ------------------------------------------------------------------ main loop
-def connect_auto(args):
-    """Start app-server, trying CODEX_HOME candidates until one returns limits."""
-    cmd = build_command(args)
-    if args.codex_home:
-        homes = [args.codex_home]
-    else:
-        saved = load_state().get("home", "__none__")
-        homes = candidate_homes()
+def wsl_homes(explicit: str | None = None) -> list[str]:
+    """Codex homes inside WSL, reached through the \\\\wsl.localhost share (read-only)."""
+    if explicit:
+        return [explicit]
+    out: list[str] = []
+    for root in (r"\\wsl.localhost", r"\\wsl$"):
+        try:
+            distros = os.listdir(root)
+        except OSError:
+            continue
+        for distro in distros:
+            base = Path(root) / distro
+            users = []
+            try:
+                users = [base / "home" / u for u in os.listdir(base / "home")] + [base / "root"]
+            except OSError:
+                users = [base / "root"]
+            for u in users:
+                h = u / ".codex"
+                try:
+                    if (h / "sessions").is_dir():
+                        out.append(str(h))
+                except OSError:
+                    pass
+        if out:
+            break
+    return out
+
+
+class Source:
+    """One place Codex runs: Windows app/CLI, or inside WSL."""
+
+    def __init__(self, name: str, cmd_fn, homes_fn, state_key: str):
+        self.name, self.cmd_fn, self.homes_fn, self.state_key = name, cmd_fn, homes_fn, state_key
+        self.client: AppServerClient | None = None
+        self.skip_cycles = 0
+
+    def live(self, args) -> dict:
+        if self.client is not None:
+            try:
+                return self.client.read_limits()
+            except Exception:  # noqa: BLE001
+                self.client.stop()
+                self.client = None
+                raise
+        cmd = self.cmd_fn()
+        homes = self.homes_fn()
+        saved = load_state().get(self.state_key, "__none__")
         if saved != "__none__" and saved in homes:
             homes.remove(saved)
             homes.insert(0, saved)
-    last_exc: Exception = RuntimeError("no profile tried")
-    for home in homes:
-        client = AppServerClient(cmd, home)
-        try:
-            client.start()
-            result = client.read_limits()
-            save_state({"home": home})
-            log(f"connected, CODEX_HOME={home or 'default'}")
-            return client, result
-        except Exception as exc:  # noqa: BLE001
-            log(f"home {home or 'default'}: {type(exc).__name__}: {exc}")
-            last_exc = exc
-            client.stop()
-    raise last_exc
+        last_exc: Exception = RuntimeError("no profile tried")
+        for home in homes:
+            client = AppServerClient(cmd, home)
+            try:
+                client.start()
+                result = client.read_limits()
+                st = load_state(); st[self.state_key] = home; save_state(st)
+                log(f"{self.name}: connected, CODEX_HOME={home or 'default'}")
+                self.client = client
+                return result
+            except Exception as exc:  # noqa: BLE001
+                log(f"{self.name}: home {home or 'default'}: {type(exc).__name__}: {exc}")
+                last_exc = exc
+                client.stop()
+        raise last_exc
+
+    def stop(self) -> None:
+        if self.client:
+            self.client.stop()
+            self.client = None
 
 
-def one_cycle(client: AppServerClient | None, args, last_ok):
+def make_sources(args) -> list[Source]:
+    srcs: list[Source] = []
+    if args.mock:
+        return [Source("Windows", lambda: [sys.executable, args.mock], lambda: [args.codex_home] if args.codex_home else [None], "home_win")]
+    if not args.wsl:
+        srcs.append(Source("Windows", lambda: build_command(args),
+                           lambda: [args.codex_home] if args.codex_home else candidate_homes(), "home_win"))
+    if (args.wsl or (os.name == "nt" and not args.no_wsl)) and shutil.which("wsl.exe"):
+        distro = ["-d", args.wsl_distro] if args.wsl_distro else []
+        srcs.append(Source("WSL", lambda: ["wsl.exe", *distro, "-e", "bash", "-lc", "codex app-server"],
+                           lambda: [None], "home_wsl"))
+    return srcs
+
+
+def log_candidates(args) -> list[tuple[str, dict, float]]:
+    out = []
+    groups = []
+    if not args.wsl:
+        groups.append(("Windows", [args.codex_home] if args.codex_home else candidate_homes()))
+    if args.wsl or not args.no_wsl:
+        groups.append(("WSL", wsl_homes(args.wsl_codex_home) if os.name == "nt" or args.wsl_codex_home else []))
+    for name, homes in groups:
+        if homes:
+            got = read_session_log_limits(homes)
+            if got:
+                out.append((name, got[0], got[1]))
+    return out
+
+
+def stamp_of(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%a %I:%M %p").replace(" 0", " ")
+
+
+def one_cycle(sources: list[Source], args, last_ok):
     now = time.time()
-    try:
-        if client is None:
-            client, result = connect_auto(args)
-        else:
-            result = client.read_limits()
-        wins = pick_windows(result)
-        status = "OK" if (wins["five"] or wins["week"]) else "NO_DATA"
-        v = build_vars(result, status, now, now)
-        return client, v, now
-    except PermissionError as exc:
-        status = "SIGN_IN"
-        log(str(exc))
-    except Exception as exc:  # noqa: BLE001
-        status = "ERROR"
-        log(f"{type(exc).__name__}: {exc}")
-    if client:
-        client.stop()
-    # Fallback: newest numbers Codex wrote into its own session logs
-    got = read_session_log_limits(candidate_homes())
-    if got:
-        result, as_of = got
+    status = "ERROR"
+    lives: list[tuple[str, dict]] = []
+    for src in sources:
+        if src.skip_cycles > 0:
+            src.skip_cycles -= 1
+            continue
+        try:
+            res = src.live(args)
+            if pick_windows(res)["five"] or pick_windows(res)["week"]:
+                lives.append((src.name, res))
+        except PermissionError as exc:
+            status = "SIGN_IN"
+            log(f"{src.name}: {exc}")
+            src.skip_cycles = 4 if src.name == "WSL" else 0
+        except Exception as exc:  # noqa: BLE001
+            log(f"{src.name}: {type(exc).__name__}: {exc}")
+            src.skip_cycles = 9 if src.name == "WSL" else 0
+    if lives:
+        name, result = lives[0]  # Windows first, then WSL
+        if len(lives) > 1:
+            a_, b_ = pick_windows(lives[0][1]), pick_windows(lives[1][1])
+            if (a_["week"] or {}).get("usedPercent") != (b_["week"] or {}).get("usedPercent"):
+                log("Windows and WSL live reads differ (different accounts?)")
+        v = build_vars(result, "OK", now, now)
+        v["Source"] = f"{name} (live)"
+        return v, now
+    # Fallback: newest numbers Codex wrote into its own session logs (Windows and WSL)
+    cands = log_candidates(args)
+    if cands:
+        name, result, as_of = max(cands, key=lambda c: c[2])
         result = apply_log_staleness(result, as_of, now)
-        stamp = datetime.fromtimestamp(as_of).strftime("%a %I:%M %p").replace(" 0", " ")
-        usable = bool(pick_windows(result)["five"] or pick_windows(result)["week"])
-        if usable:
-            note = f"From Codex session log (as of {stamp}); updates when you use Codex"
-            log(f"live read failed ({status}); using session log from {stamp}")
-            return None, build_vars(result, "LOG", now, as_of, note), last_ok
-        note = f"STALE: no live data. Newest Codex log snapshot is from {stamp}"
-        log(f"live read failed ({status}); session log snapshot too old ({stamp}), showing --")
-        return None, build_vars(None, "STALE", now, last_ok, note), last_ok
+        stamp = stamp_of(as_of)
+        w = pick_windows(result)
+        if w["five"] or w["week"]:
+            note = f"{name} log, this laptop only (as of {stamp}); not live"
+            log(f"live read failed ({status}); using {name} session log from {stamp}")
+            v = build_vars(result, "LOG", now, as_of, note)
+            v["Source"] = f"{name} log"
+            return v, last_ok
+        note = f"STALE: no live read. Newest laptop log ({name}) is from {stamp}"
+        log(f"live read failed ({status}); newest log snapshot too old ({name} {stamp}), showing --")
+        v = build_vars(None, "STALE", now, last_ok, note)
+        v["Source"] = f"{name} log (old)"
+        return v, last_ok
     # keep last good numbers on screen when possible
     prev = {}
     try:
@@ -545,13 +644,17 @@ def one_cycle(client: AppServerClient | None, args, last_ok):
     base = build_vars(None, status, now, last_ok)
     for k, val in base.items():
         prev.setdefault(k, val)
-    return None, prev, last_ok
+    prev["Source"] = "none"
+    return prev, last_ok
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Codex usage meter daemon")
     ap.add_argument("--codex", help="Path to codex(.exe)")
-    ap.add_argument("--wsl", action="store_true", help="Run `codex app-server` inside WSL")
+    ap.add_argument("--wsl", action="store_true", help="Use ONLY Codex inside WSL (default: Windows and WSL both)")
+    ap.add_argument("--no-wsl", action="store_true", help="Do not use WSL at all")
+    ap.add_argument("--wsl-distro", help="WSL distro name for the live read (default distro if omitted)")
+    ap.add_argument("--wsl-codex-home", help=r"WSL .codex folder as a Windows path, e.g. \\wsl.localhost\Ubuntu\home\me\.codex")
     ap.add_argument("--codex-home", help="CODEX_HOME to use (default: Codex's own)")
     ap.add_argument("--interval", type=int, default=60, help="Seconds between reads (min 30)")
     ap.add_argument("--once", action="store_true", help="Read once, print, write files, exit")
@@ -573,15 +676,16 @@ def main() -> int:
         return 0
 
     interval = max(30, args.interval)
-    client, last_ok = None, None
+    sources = make_sources(args)
+    last_ok = None
     while True:
-        client, v, last_ok = one_cycle(client, args, last_ok)
+        v, last_ok = one_cycle(sources, args, last_ok)
         write_outputs(v)
         refresh_skin(args.rainmeter, args.config)
         if args.once:
             print(json.dumps(v, indent=2))
-            if client:
-                client.stop()
+            for src in sources:
+                src.stop()
             return 0 if v.get("Status") == "OK" else 1
         time.sleep(interval)
 

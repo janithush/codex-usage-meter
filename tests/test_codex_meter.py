@@ -92,7 +92,53 @@ class LogFallback(unittest.TestCase):
                 mock.unlink()
             v = json.loads(p.stdout)
             self.assertEqual(v["Status"], "LOG"); self.assertEqual(v["FiveUsed"], "13%"); self.assertEqual(v["WeekUsed"], "93%")
-            self.assertIn("session log", v["Note"])
+            self.assertIn("this laptop only", v["Note"])
+
+class MultiSource(unittest.TestCase):
+    def _log(self, home, age_secs, used):
+        import time, datetime as dt
+        d = Path(home) / "sessions" / "2026" / "12" / "01"; d.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        ev = {"timestamp": dt.datetime.fromtimestamp(now - age_secs, dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex",
+              "primary": {"used_percent": used, "window_minutes": 300, "resets_at": int(now + 3600)},
+              "secondary": {"used_percent": used + 1, "window_minutes": 10080, "resets_at": int(now + 86400)}}}}
+        (d / "rollout-t.jsonl").write_text(json.dumps(ev) + "\n")
+
+    def _run(self, mode, win_home, wsl_home):
+        mock = ROOT / "tests" / f"_mock_ms_{mode}.py"
+        mock.write_text(f"import sys; sys.argv=['m','{mode}']; exec(open(r'{MOCK}').read())")
+        try:
+            p = subprocess.run([sys.executable, str(ROOT / "codex_meter.py"), "--once", "--mock", str(mock),
+                                "--wsl-codex-home", wsl_home], capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, CODEX_HOME=win_home))
+        finally:
+            mock.unlink()
+        return json.loads(p.stdout)
+
+    def test_freshest_log_wins_and_is_labelled(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self._log(a, 3600, 10); self._log(b, 120, 40)
+            v = self._run("auth", a, b)
+            self.assertEqual(v["Status"], "LOG"); self.assertEqual(v["Source"], "WSL log"); self.assertEqual(v["FiveUsed"], "40%")
+            self.assertIn("WSL", v["Note"])
+            self._log(a, 30, 55)
+            v = self._run("auth", a, b)
+            self.assertEqual(v["Source"], "Windows log"); self.assertEqual(v["FiveUsed"], "55%")
+
+    def test_live_labelled(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            v = self._run("ok", a, b)
+            self.assertEqual(v["Source"], "Windows (live)"); self.assertEqual(v["Status"], "OK")
+
+    def test_all_logs_old_is_stale(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self._log(a, 5 * 3600, 10); self._log(b, 6 * 3600, 20)
+            v = self._run("auth", a, b)
+            self.assertEqual(v["Status"], "STALE"); self.assertEqual(v["FiveUsed"], "--")
 
 if __name__ == "__main__":
     unittest.main()
