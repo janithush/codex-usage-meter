@@ -105,6 +105,82 @@ class Refresh(unittest.TestCase):
         self.assertIn("account/read", cm.ALLOWED_METHODS)
         self.assertNotIn("account/login/start", cm.ALLOWED_METHODS)
 
+class ErrorCategories(unittest.TestCase):
+    def _run(self, mode, extra_env=None):
+        mock = ROOT / "tests" / f"_mock_ec_{mode}.py"
+        mock.write_text(f"import sys; sys.argv=['m','{mode}']; exec(open(r'{MOCK}').read())")
+        try:
+            p = subprocess.run([sys.executable, str(ROOT / "codex_meter.py"), "--once", "--mock", str(mock)],
+                               capture_output=True, text=True, timeout=60, env=dict(os.environ, **(extra_env or {})))
+        finally:
+            mock.unlink()
+        return p
+
+    def test_offline_category(self):
+        v = json.loads(self._run("offline").stdout)
+        self.assertEqual(v["Status"], "OFFLINE")
+        self.assertIn("No internet", v["Note"])
+        self.assertNotIn("ENETUNREACH", v["Note"]); self.assertNotIn("32000", v["Note"])  # never raw errors
+
+    def test_server_category(self):
+        v = json.loads(self._run("server").stdout)
+        self.assertEqual(v["Status"], "SERVER"); self.assertIn("server issue", v["Note"])
+        self.assertNotIn("500", v["Note"])
+
+    def test_timeout_category(self):
+        v = json.loads(self._run("hang", {"CODEX_METER_TIMEOUT": "2"}).stdout)
+        self.assertEqual(v["Status"], "TIMEOUT"); self.assertIn("not responding", v["Note"])
+
+    def test_malformed_response_is_server(self):
+        v = json.loads(self._run("garbage").stdout)
+        self.assertEqual(v["Status"], "SERVER")
+
+    def test_process_died_is_server(self):
+        v = json.loads(self._run("die").stdout)
+        self.assertEqual(v["Status"], "SERVER")
+
+    def test_classify_error(self):
+        self.assertEqual(cm.classify_error(PermissionError("401 authentication required")), "SIGN_IN")
+        self.assertEqual(cm.classify_error(TimeoutError("Codex did not answer in time")), "TIMEOUT")
+        self.assertEqual(cm.classify_error(FileNotFoundError("codex.exe")), "SETUP")
+        self.assertEqual(cm.classify_error(OSError("codex app-server exited")), "SERVER")
+        self.assertEqual(cm.classify_error(RuntimeError("Codex binary not found. Run --find")), "SETUP")
+        self.assertEqual(cm.classify_error(RuntimeError("Codex usage unavailable: 503")), "SERVER")
+        self.assertEqual(cm.classify_error(RuntimeError("something weird")), "ERROR")
+
+    def test_last_numbers_kept_with_friendly_note(self):
+        ok = self._run("ok")  # writes data.json with real numbers first
+        self.assertEqual(json.loads(ok.stdout)["Status"], "OK")
+        v = json.loads(self._run("offline").stdout)
+        self.assertEqual(v["Status"], "OFFLINE")
+        self.assertEqual(v["FiveUsed"], "37%")  # last good numbers stay on screen
+        self.assertIn("showing last numbers", v["Note"])
+
+    def test_backoff_grows_and_recovers(self):
+        src = cm.Source("Windows", None, None, "home_win")
+        args = type("A", (), {"mock": None, "codex": None, "wsl": False, "with_wsl": False,
+                              "codex_home": None, "wsl_codex_home": None})()
+        def boom(_args):
+            raise RuntimeError("internal server error")
+        src.live = boom
+        cm.one_cycle([src], args, None)  # failure 1
+        self.assertEqual(src.skip_cycles, 1)
+        self.assertEqual(src.last_category, "SERVER")
+        cm.one_cycle([src], args, None)  # skipped cycle: counts down
+        self.assertEqual(src.skip_cycles, 0)
+        cm.one_cycle([src], args, None)  # failure 2: longer backoff
+        self.assertEqual(src.skip_cycles, 2)
+        src.fail_streak = 15; src.skip_cycles = 0
+        cm.one_cycle([src], args, None)  # still capped
+        self.assertEqual(src.skip_cycles, 10)
+        src.skip_cycles = 0
+        src.live = lambda _args: {"rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 300,
+                                                             "resetsAt": 4_000_000_000}}}
+        v, _ = cm.one_cycle([src], args, None)
+        self.assertEqual(v["Status"], "OK")
+        self.assertEqual(src.fail_streak, 0); self.assertIsNone(src.last_category)
+
+
 class MultiSource(unittest.TestCase):
     def _log(self, home, age_secs, used):
         import time, datetime as dt

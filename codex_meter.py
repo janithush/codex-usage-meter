@@ -27,14 +27,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
 LOG_FILE = HERE / "daemon.log"
 FIVE_HOUR_MINS = 300
 WEEK_MINS = 10080
-REQUEST_TIMEOUT = 25.0
+REQUEST_TIMEOUT = float(os.environ.get("CODEX_METER_TIMEOUT") or 25.0)  # env override is for tests
 ALLOWED_METHODS = {"initialize", "account/rateLimits/read", "account/read"}
 
 
@@ -232,7 +232,7 @@ class AppServerClient:
             try:
                 self.request("account/read", {"refreshToken": True})
             except Exception as exc:  # noqa: BLE001
-                log(f"refresh via account/read failed: {type(exc).__name__}: {exc}")
+                log(f"refresh via account/read failed: {type(exc).__name__}: {safe_text(exc, 200)}")
             return self.request("account/rateLimits/read")
 
     def stop(self) -> None:
@@ -385,7 +385,10 @@ def read_session_log_limits(homes: list[str | None], max_files: int = 12):
         base = Path(h) if h else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         sess = base / "sessions"
         if sess.is_dir():
-            files += [(f.stat().st_mtime, f) for f in sess.rglob("rollout-*.jsonl") if f.is_file()]
+            try:
+                files += [(f.stat().st_mtime, f) for f in sess.rglob("rollout-*.jsonl") if f.is_file()]
+            except OSError:  # unreadable folder (permissions, broken share): skip it
+                continue
     files.sort(reverse=True)
     best = None
     for mtime, f in files[:max_files]:
@@ -568,6 +571,8 @@ class Source:
         self.name, self.cmd_fn, self.homes_fn, self.state_key = name, cmd_fn, homes_fn, state_key
         self.client: AppServerClient | None = None
         self.skip_cycles = 0
+        self.fail_streak = 0          # consecutive failed cycles, for backoff
+        self.last_category: str | None = None  # category of the most recent failure
 
     def live(self, args) -> dict:
         if self.client is not None:
@@ -641,25 +646,86 @@ def stamp_of(epoch: float) -> str:
     return datetime.fromtimestamp(epoch).strftime("%a %I:%M %p").replace(" 0", " ")
 
 
+# ------------------------------------------------------------------ error categories
+# Every failure becomes one of these; the skin shows ONLY these fixed friendly
+# notes, never a raw error number, exception text or link. Details go to daemon.log.
+CATEGORY_NOTES = {
+    "SIGN_IN": "Codex login expired - sign in again",
+    "OFFLINE": "No internet connection - retrying",
+    "SERVER": "Codex server issue - retrying",
+    "TIMEOUT": "Codex is not responding - retrying",
+    "SETUP": "Codex app not found - open Codex once",
+    "ERROR": "Could not read usage - retrying",
+}
+_OFFLINE_WORDS = ("network", "offline", "internet", "econn", "enet", "dns", "socket",
+                  "unreachable", "no route", "refused", "connection")
+_SERVER_WORDS = ("500", "502", "503", "504", "server", "internal", "overloaded",
+                 "unavailable", "bad response", "429", "too many", "403", "forbidden",
+                 "exited", "eof")
+_TIMEOUT_WORDS = ("timed out", "timeout", "deadline")
+
+
+def classify_error(exc: BaseException) -> str:
+    """Map any failure from a read attempt to a CATEGORY_NOTES key."""
+    if isinstance(exc, PermissionError):
+        return "SIGN_IN"
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    if isinstance(exc, FileNotFoundError):
+        return "SETUP"  # codex binary vanished or was never installed
+    text = safe_text(exc, 400).lower()
+    if isinstance(exc, OSError):
+        # app-server process died or could not start
+        return "OFFLINE" if any(w in text for w in _OFFLINE_WORDS) else "SERVER"
+    if "not found" in text and "codex" in text:
+        return "SETUP"
+    if any(w in text for w in _TIMEOUT_WORDS):
+        return "TIMEOUT"
+    if any(w in text for w in _OFFLINE_WORDS):
+        return "OFFLINE"
+    if any(w in text for w in _SERVER_WORDS):
+        return "SERVER"
+    return "ERROR"
+
+
+_CATEGORY_PRIORITY = ("SIGN_IN", "SETUP", "OFFLINE", "TIMEOUT", "SERVER", "ERROR")
+
+
+def pick_status(categories: list[str]) -> str:
+    """One status for the cycle: the most actionable category seen across sources."""
+    for cat in _CATEGORY_PRIORITY:
+        if cat in categories:
+            return cat
+    return "ERROR"
+
+
 def one_cycle(sources: list[Source], args, last_ok):
     now = time.time()
-    status = "ERROR"
+    cats: list[str] = []
     lives: list[tuple[str, dict]] = []
     for src in sources:
         if src.skip_cycles > 0:
             src.skip_cycles -= 1
+            if src.last_category:
+                cats.append(src.last_category)  # still in backoff for this reason
             continue
         try:
             res = src.live(args)
+            src.fail_streak = 0
+            src.last_category = None
             if pick_windows(res)["five"] or pick_windows(res)["week"]:
                 lives.append((src.name, res))
-        except PermissionError as exc:
-            status = "SIGN_IN"
-            log(f"{src.name}: {exc}")
-            src.skip_cycles = 4 if src.name == "WSL" else 0
         except Exception as exc:  # noqa: BLE001
-            log(f"{src.name}: {type(exc).__name__}: {exc}")
-            src.skip_cycles = 9 if src.name == "WSL" else 0
+            cat = classify_error(exc)
+            log(f"{src.name}: {cat}: {type(exc).__name__}: {safe_text(exc, 300)}")
+            src.fail_streak += 1
+            src.last_category = cat
+            # backoff: the longer a source keeps failing, the less often we poke it
+            base = (4 if cat == "SIGN_IN" else 9) if src.name == "WSL" else 0
+            cap = 20 if src.name == "WSL" else 10
+            src.skip_cycles = min(base + src.fail_streak, cap)
+            cats.append(cat)
+    status = pick_status(cats)
     if lives:
         name, result = lives[0]  # Windows first, then WSL
         if len(lives) > 1:
@@ -682,7 +748,7 @@ def one_cycle(sources: list[Source], args, last_ok):
             v = build_vars(result, "LOG", now, as_of, note)
             v["Source"] = f"{name} log"
             return v, last_ok
-        note = f"STALE: no live read. Newest laptop log ({name}) is from {stamp}"
+        note = f"{CATEGORY_NOTES[status]}; newest {name} log from {stamp} too old"
         log(f"live read failed ({status}); newest log snapshot too old ({name} {stamp}), showing --")
         v = build_vars(None, "STALE", now, last_ok, note)
         v["Source"] = f"{name} log (old)"
@@ -693,7 +759,10 @@ def one_cycle(sources: list[Source], args, last_ok):
         prev = json.loads(OUT_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    prev.update({"Status": status, "Note": {"SIGN_IN": "Codex sign-in problem, see daemon.log"}.get(status, "Read failed, see daemon.log") + "; showing last numbers",
+    note = CATEGORY_NOTES[status]
+    if prev.get("FiveUsed") not in (None, "--"):
+        note += "; showing last numbers"
+    prev.update({"Status": status, "Note": note,
                  "UpdatedAt": datetime.fromtimestamp(now).strftime("%I:%M:%S %p").lstrip("0")})
     base = build_vars(None, status, now, last_ok)
     for k, val in base.items():
@@ -759,16 +828,42 @@ def main() -> int:
     interval = max(30, args.interval)
     sources = make_sources(args)
     last_ok = None
-    while True:
-        v, last_ok = one_cycle(sources, args, last_ok)
-        write_outputs(v)
-        refresh_skin(args.rainmeter, args.config)
-        if args.once:
-            print(json.dumps(v, indent=2))
-            for src in sources:
-                src.stop()
-            return 0 if v.get("Status") == "OK" else 1
-        time.sleep(interval)
+    try:
+        while True:
+            try:
+                v, last_ok = one_cycle(sources, args, last_ok)
+            except Exception as exc:  # noqa: BLE001 - the daemon must never crash
+                log(f"cycle failed unexpectedly: {type(exc).__name__}: {safe_text(exc, 300)}")
+                now = time.time()
+                prev = {}
+                try:
+                    prev = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                note = CATEGORY_NOTES["ERROR"]
+                if prev.get("FiveUsed") not in (None, "--"):
+                    note += "; showing last numbers"
+                prev.update({"Status": "ERROR", "Note": note,
+                             "UpdatedAt": datetime.fromtimestamp(now).strftime("%I:%M:%S %p").lstrip("0")})
+                for k, val in build_vars(None, "ERROR", now, last_ok).items():
+                    prev.setdefault(k, val)
+                prev["Source"] = "none"
+                v = prev
+            try:
+                write_outputs(v)
+            except OSError as exc:  # disk full / locked file: keep last values on screen, keep going
+                log(f"cannot write variables.inc: {type(exc).__name__}: {safe_text(exc, 200)}")
+            refresh_skin(args.rainmeter, args.config)
+            if args.once:
+                print(json.dumps(v, indent=2))
+                return 0 if v.get("Status") == "OK" else 1
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for src in sources:
+            src.stop()
+    return 0
 
 
 if __name__ == "__main__":

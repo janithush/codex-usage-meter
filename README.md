@@ -35,11 +35,20 @@ or from a clone: `python3 codex_meter.py --check`. It does one live read (with t
 ## Expired login (401)
 `account/rateLimits/read` does not refresh an expired login by itself. On a 401 the meter asks Codex to refresh its own login (`account/read` with `refreshToken: true`, the normal Codex refresh flow) and retries once. The meter never reads or handles tokens; Codex updates its own login file as it does in normal use.
 
+## If something goes wrong
+The widget never shows a raw error number, link or exception, and the daemon never crashes. The banner at the bottom says what happened in plain words, the last good numbers stay on screen, and it retries by itself with backoff (a failing source is poked less often the longer it fails). Details are in `daemon.log`.
+- `Codex login expired - sign in again` (SIGN_IN): the meter first tries Codex's own token refresh; if that is not enough, sign in via the Codex app and it recovers.
+- `No internet connection - retrying` (OFFLINE)
+- `Codex server issue - retrying` (SERVER): the Codex service is having a problem, or the local app-server stopped.
+- `Codex is not responding - retrying` (TIMEOUT)
+- `Codex app not found - open Codex once` (SETUP)
+- `Could not read usage - retrying` (ERROR): anything else.
+
 ## Troubleshooting
 - Not found: pass the binary: `python codex_meter.py --codex "C:\path\to\codex.exe"`. The Windows Codex app bundles `codex.exe` in its `resources` folder; set `CODEX_CLI_PATH` to it if you know where it is.
 - Codex only lives in WSL: `python codex_meter.py --wsl`.
 - `SIGN_IN` status: run `python codex_meter.py --diagnose` and read its lines (it shows which Codex profile folders exist, whether auth.json is present, `codex login status`, and the app-server answer; no secrets are printed). The meter tries several profile folders automatically and remembers the one that works; force one with `--codex-home PATH`. If Codex itself is not signed in, sign in via the Codex app and the meter recovers by itself.
-- Status `ERROR` / `NO_DATA`: see `daemon.log`. Last good numbers stay on screen.
+- Any error status: the widget banner names it in plain words (see the list above); details are in `daemon.log`. Last good numbers stay on screen.
 - Percentages come from an unofficial Codex method and the allowance rules can change (ChatGPT and Codex share one allowance from December). Compare with Settings > Usage once.
 
 ## Test (no login needed)
