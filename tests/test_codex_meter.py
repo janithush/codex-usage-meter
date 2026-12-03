@@ -227,5 +227,38 @@ class MultiSource(unittest.TestCase):
             v = self._run("auth", a, b)
             self.assertEqual(v["Status"], "STALE"); self.assertEqual(v["FiveUsed"], "--")
 
+class AutoRefresh(unittest.TestCase):
+    """v1.6.1: the meter must update on its own, without clicks or manual refreshes."""
+
+    def test_skin_timer_repeats_forever(self):
+        # Rainmeter's Counter is NOT reset by !Refresh, so Formula=Counter with
+        # IfEqualValue=30 fired exactly once after load and then never again.
+        ini = (ROOT / "CodexMeter.ini").read_text(encoding="utf-8")
+        self.assertIn("Formula=Counter % 30", ini)
+        self.assertIn("IfEqualValue=0", ini)
+        self.assertNotIn("Formula=Counter\n", ini)
+
+    def test_find_rainmeter_via_path(self):
+        from unittest import mock
+        with mock.patch.object(cm.shutil, "which", side_effect=lambda n: "/usr/bin/Rainmeter.exe" if "Rainmeter" in n else None):
+            self.assertEqual(cm.find_rainmeter(), "/usr/bin/Rainmeter.exe")
+
+    def test_find_rainmeter_none_off_windows(self):
+        from unittest import mock
+        with mock.patch.object(cm.shutil, "which", return_value=None), \
+             mock.patch.object(cm.os, "name", "posix"):
+            self.assertIsNone(cm.find_rainmeter())
+
+    def test_refresh_skin_calls_rainmeter_bang(self):
+        from unittest import mock
+        with mock.patch.object(cm.subprocess, "run") as run:
+            cm.refresh_skin("/x/Rainmeter.exe", "CodexMeter")
+            run.assert_called_once()
+            self.assertEqual(run.call_args[0][0][:2], ["/x/Rainmeter.exe", "!Refresh"])
+        with mock.patch.object(cm.subprocess, "run") as run:
+            cm.refresh_skin(None, "CodexMeter")  # no path: never calls anything
+            run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
