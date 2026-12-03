@@ -2,7 +2,7 @@
 
 A small Rainmeter widget that shows your Codex **5-hour** and **weekly** usage and when each one resets. Same style as the SLT / Dialog meters.
 
-How it works: `codex_meter.py` starts `codex app-server` (the same program the Codex app uses), sends one read-only request, `account/rateLimits/read`, every ~60 s, and writes `variables.inc`. The skin `CodexMeter.ini` reads that file.
+How it works: `codex_meter.py` starts `codex app-server` (the same program the Codex app uses), sends one read-only request, `account/rateLimits/read`, every ~60 s, and writes `variables.inc`. The skin `CodexMeter.ini` reads that file. It re-reads it every 30 s on its own timer, and the daemon also refreshes the skin right after each write when it can find Rainmeter.exe (`--no-refresh` turns that off), so the numbers update by themselves - no clicks, no Refresh all.
 
 ## Safety
 - Python standard library only. No pip packages.
@@ -45,6 +45,7 @@ The widget never shows a raw error number, link or exception, and the daemon nev
 - `Could not read usage - retrying` (ERROR): anything else.
 
 ## Troubleshooting
+- Numbers only change when you click or manually refresh: fixed in v1.6.1. The skin's reload timer used Rainmeter's `Counter`, which is not reset by `!Refresh`, so it fired once after load and never again. Update the skin and the script; the daemon now also pushes a refresh after each write.
 - Not found: pass the binary: `python codex_meter.py --codex "C:\path\to\codex.exe"`. The Windows Codex app bundles `codex.exe` in its `resources` folder; set `CODEX_CLI_PATH` to it if you know where it is.
 - Codex only lives in WSL: `python codex_meter.py --wsl`.
 - `SIGN_IN` status: run `python codex_meter.py --diagnose` and read its lines (it shows which Codex profile folders exist, whether auth.json is present, `codex login status`, and the app-server answer; no secrets are printed). The meter tries several profile folders automatically and remembers the one that works; force one with `--codex-home PATH`. If Codex itself is not signed in, sign in via the Codex app and the meter recovers by itself.

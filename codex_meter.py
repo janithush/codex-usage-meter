@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 HERE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
 OUT_INC = HERE / "variables.inc"
 OUT_JSON = HERE / "data.json"
@@ -347,6 +347,24 @@ def write_outputs(v: dict) -> None:
     tmpj = OUT_JSON.with_suffix(".jtmp")
     tmpj.write_text(json.dumps(v, indent=2), encoding="utf-8")
     os.replace(tmpj, OUT_JSON)
+
+
+def find_rainmeter() -> str | None:
+    """Path to Rainmeter.exe, or None. Used to push !Refresh after each write,
+    so the skin shows new numbers right away instead of waiting for its own timer."""
+    exe = shutil.which("Rainmeter.exe") or shutil.which("Rainmeter")
+    if exe:
+        return exe
+    if os.name == "nt":
+        bases = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")]
+        for base in bases:
+            if not base:
+                continue
+            p = Path(base) / "Rainmeter" / "Rainmeter.exe"
+            if p.is_file():
+                return str(p)
+    return None
 
 
 def refresh_skin(rainmeter: str | None, config: str) -> None:
@@ -808,7 +826,8 @@ def main() -> int:
     ap.add_argument("--find", action="store_true", help="List codex binaries found, then exit")
     ap.add_argument("--diagnose", action="store_true", help="Show where Codex keeps its login and test each profile")
     ap.add_argument("--mock", help=argparse.SUPPRESS)
-    ap.add_argument("--rainmeter", help="Path to Rainmeter.exe to !Refresh the skin after each write")
+    ap.add_argument("--rainmeter", help="Path to Rainmeter.exe to !Refresh the skin after each write (auto-detected if omitted)")
+    ap.add_argument("--no-refresh", action="store_true", help="Never push !Refresh to Rainmeter; the skin's own 30 s timer still reloads")
     ap.add_argument("--config", default="CodexMeter", help="Rainmeter config name for --rainmeter")
     args = ap.parse_args()
 
@@ -826,6 +845,11 @@ def main() -> int:
         return run_check(args)
 
     interval = max(30, args.interval)
+    rainmeter = None if args.no_refresh else (args.rainmeter or find_rainmeter())
+    if rainmeter:
+        log(f"push refresh: {rainmeter} !Refresh {args.config} after each write")
+    else:
+        log("push refresh off (Rainmeter.exe not found or --no-refresh); skin reloads on its own 30 s timer")
     sources = make_sources(args)
     last_ok = None
     try:
@@ -853,7 +877,7 @@ def main() -> int:
                 write_outputs(v)
             except OSError as exc:  # disk full / locked file: keep last values on screen, keep going
                 log(f"cannot write variables.inc: {type(exc).__name__}: {safe_text(exc, 200)}")
-            refresh_skin(args.rainmeter, args.config)
+            refresh_skin(rainmeter, args.config)
             if args.once:
                 print(json.dumps(v, indent=2))
                 return 0 if v.get("Status") == "OK" else 1
